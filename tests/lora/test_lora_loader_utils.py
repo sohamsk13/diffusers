@@ -218,3 +218,81 @@ def test_load_lora_into_flattened_clip_text_encoder():
 
     torch.testing.assert_close(q_proj.lora_A["test"].weight, lora_a)
     torch.testing.assert_close(q_proj.lora_B["test"].weight, lora_b)
+
+
+# A Krea 2 checkpoint stored in diffusers layout can carry an `alpha` entry per adapter; it has to load.
+from diffusers import Krea2Transformer2DModel  # noqa: E402
+from diffusers.loaders.lora_pipeline import Krea2LoraLoaderMixin  # noqa: E402
+
+
+def _tiny_krea2_transformer():
+    torch.manual_seed(0)
+    return Krea2Transformer2DModel(
+        in_channels=16,
+        num_layers=2,
+        attention_head_dim=8,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=32,
+        timestep_embed_dim=8,
+        text_hidden_dim=16,
+        num_text_layers=3,
+        text_num_attention_heads=2,
+        text_num_key_value_heads=1,
+        text_intermediate_size=16,
+        num_layerwise_text_blocks=1,
+        num_refiner_text_blocks=1,
+        axes_dims_rope=(4, 2, 2),
+        rope_theta=1000.0,
+    )
+
+
+class _TinyKrea2LoraLoader(Krea2LoraLoaderMixin):
+    _lora_loadable_modules = ["transformer"]
+    transformer_name = "transformer"
+    hf_device_map = None
+    components = {}
+
+    def __init__(self, transformer):
+        self.transformer = transformer
+
+
+def test_krea2_alpha_is_folded_into_the_up_weight():
+    down = torch.ones(4, 8)
+    up = torch.ones(8, 4)
+    state_dict = {
+        "transformer.transformer_blocks.0.attn.to_q.lora_A.weight": down,
+        "transformer.transformer_blocks.0.attn.to_q.lora_B.weight": up,
+        "transformer.transformer_blocks.0.attn.to_q.alpha": torch.tensor(8.0),
+    }
+
+    converted = Krea2LoraLoaderMixin.lora_state_dict(state_dict)
+
+    assert "transformer.transformer_blocks.0.attn.to_q.alpha" not in converted
+    # rank 4, alpha 8 -> scale 2, applied to the up half.
+    assert torch.equal(converted["transformer.transformer_blocks.0.attn.to_q.lora_B.weight"], up * 2)
+    assert torch.equal(converted["transformer.transformer_blocks.0.attn.to_q.lora_A.weight"], down)
+
+
+def test_krea2_alpha_without_its_weight_pair_raises():
+    state_dict = {
+        "transformer.transformer_blocks.0.attn.to_q.lora_A.weight": torch.ones(4, 8),
+        "transformer.transformer_blocks.0.attn.to_q.alpha": torch.tensor(8.0),
+    }
+
+    with pytest.raises(ValueError):
+        Krea2LoraLoaderMixin.lora_state_dict(state_dict)
+
+
+def test_krea2_load_lora_weights_accepts_alpha():
+    pipe = _TinyKrea2LoraLoader(_tiny_krea2_transformer())
+    w = pipe.transformer.transformer_blocks[0].attn.to_q.weight.shape
+    state_dict = {
+        "transformer.transformer_blocks.0.attn.to_q.lora_A.weight": torch.zeros(2, w[1]),
+        "transformer.transformer_blocks.0.attn.to_q.lora_B.weight": torch.zeros(w[0], 2),
+        "transformer.transformer_blocks.0.attn.to_q.alpha": torch.tensor(2.0),
+    }
+
+    pipe.load_lora_weights(state_dict, adapter_name="krea2_alpha")
+
+    assert "krea2_alpha" in pipe.transformer.peft_config

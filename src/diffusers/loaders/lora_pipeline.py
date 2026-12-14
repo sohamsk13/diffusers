@@ -4658,6 +4658,21 @@ class Krea2LoraLoaderMixin(LoraBaseMixin):
         if is_non_diffusers_format:
             state_dict = _convert_non_diffusers_krea2_lora_to_diffusers(state_dict)
 
+        # Diffusers-layout checkpoints can carry an `alpha` entry per adapter. Fold it into the weights, the way
+        # `_convert_non_diffusers_krea2_lora_to_diffusers` does for the other layouts, so the entries do not trip the
+        # `'lora'` format check in `load_lora_weights`.
+        for alpha_key in [key for key in state_dict if key.endswith(".alpha")]:
+            module = alpha_key.removesuffix(".alpha")
+            down_weight = state_dict.get(f"{module}.lora_A.weight")
+            up_weight = state_dict.get(f"{module}.lora_B.weight")
+            if down_weight is None or up_weight is None:
+                raise ValueError(
+                    f"Cannot load the LoRA for `{module}`: `{alpha_key}` is present but the matching "
+                    "`lora_A`/`lora_B` weights are not."
+                )
+            alpha = state_dict.pop(alpha_key).reshape(-1)[0].item()
+            state_dict[f"{module}.lora_B.weight"] = up_weight * (alpha / down_weight.shape[0])
+
         out = (state_dict, metadata) if return_lora_metadata else state_dict
         return out
 
